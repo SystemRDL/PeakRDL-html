@@ -3,7 +3,7 @@
     {%- if field.get_property("name", default="") == "" -%}
         {{- field.inst_name -}}
     {%- else -%}
-        {{- field.inst_name}} - {{field.get_html_name()|safe -}}
+        {{- field.inst_name}} - {{get_node_name(field)|safe -}}
     {%- endif %}
     <a class="headerlink" href="#{{field.inst_name}}.desc" title="Permalink to this headline"></a>
 </h3>

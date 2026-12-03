@@ -89,7 +89,7 @@
             </select>
             {%- endif %}
         </td>
-        <td>{{(field.get_html_name() or "-")|safe}}</td>
+        <td>{{(get_node_name(field) or "-")|safe}}</td>
         <td>
             <button type="button" id="_RadixButton{{field.inst_name}}" class="radix-button"
                 title="Switch radix" aria-label="Switch radix"

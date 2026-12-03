@@ -33,7 +33,7 @@
                 {{child.inst_name}}
             {%- endif -%}
         </a></td>
-        <td>{{(child.get_html_name() or "-")|safe}}</td>
+        <td>{{(get_node_name(child) or "-")|safe}}</td>
         <td>
             <a class="headerlink" href="#{{child.inst_name}}" title="Permalink to this row"></a>
         </td>

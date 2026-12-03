@@ -26,6 +26,11 @@ if TYPE_CHECKING:
     from typing import Any, Optional, Tuple, List, Dict, Union
     from systemrdl.source_ref import SourceRefBase
 
+# RDLFormatCode tags whose expansion depends on the node they are rendered for.
+# Text that contains none of these renders identically for every node, so its
+# HTML can be cached and reused
+_NODE_DEPENDENT_DESC_TAGS_RE = re.compile(r"\[(?:index|index_parent|name|instname)\]")
+
 class HTMLExporter:
     def __init__(self, **kwargs: 'Any') -> None:
         """
@@ -65,6 +70,7 @@ class HTMLExporter:
         self.skip_not_present = True
         self.reverse_fields = False
         self.current_top_node = None # type: AddrmapNode
+        self._reset_caches()
 
         self.user_static_dir = kwargs.pop("user_static_dir", None) # type: Optional[str]
         self.show_signals = kwargs.pop("show_signals", False)
@@ -119,6 +125,13 @@ class HTMLExporter:
         self.indexer = None # type: SearchIndexer
 
 
+    def _reset_caches(self) -> None:
+        # Rendered HTML, keyed by the RDL text it was rendered from
+        self._md_desc_cache = {} # type: Dict[str, Optional[str]]
+        self._enum_desc_cache = {} # type: Dict[str, str]
+        self._html_name_cache = {} # type: Dict[str, Optional[str]]
+
+
     def export(self, nodes: 'Union[Node, List[Node]]', output_dir: str, **kwargs: 'Dict[str, Any]') -> None:
         """
         Perform the export!
@@ -170,6 +183,7 @@ class HTMLExporter:
         self.RootNodeIds = []
         self.current_id = -1
         self.indexer = SearchIndexer()
+        self._reset_caches()
 
         # Copy static files
         static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -328,6 +342,7 @@ class HTMLExporter:
             'has_enum_encoding' : has_enum_encoding,
             'get_enum_desc': self.get_enum_html_desc,
             'get_node_desc': self.get_node_html_desc,
+            'get_node_name': self.get_node_html_name,
             'get_child_addr_digits': self.get_child_addr_digits,
             'show_signals': self.show_signals,
             'has_extra_property_doc': self.has_extra_property_doc,
@@ -389,7 +404,19 @@ class HTMLExporter:
         - Transform img paths that point to local files. Copy referenced image to output
         """
 
-        desc = node.get_html_desc(self.markdown_inst)
+        desc_str = node.get_property('desc')
+        if desc_str is None:
+            return None
+
+        if _NODE_DEPENDENT_DESC_TAGS_RE.search(desc_str):
+            desc = node.get_html_desc(self.markdown_inst)
+        else:
+            # Many nodes share the same description text. Markdown conversion
+            # is costly, so only do it once per unique text
+            desc = self._md_desc_cache.get(desc_str)
+            if desc is None:
+                desc = node.get_html_desc(self.markdown_inst)
+                self._md_desc_cache[desc_str] = desc
         if desc is None:
             return desc
 
@@ -445,12 +472,34 @@ class HTMLExporter:
         return desc
 
 
+    def get_node_html_name(self, node: Node) -> 'Optional[str]':
+        """
+        Cached equivalent of ``node.get_html_name()``
+        """
+        name_str = node.get_property('name', default=None)
+        # [instname] is the only node-dependent tag that is expanded in names
+        if name_str is None or "[instname]" in name_str:
+            return node.get_html_name()
+
+        name = self._html_name_cache.get(name_str)
+        if name is None:
+            name = node.get_html_name()
+            self._html_name_cache[name_str] = name
+        return name
+
+
     def get_enum_html_desc(self, enum_member) -> str: # type: ignore
-        s = enum_member.get_html_desc(self.markdown_inst)
-        if s:
-            return s
-        else:
+        desc_str = enum_member.rdl_desc
+        if desc_str is None:
             return ""
+
+        # Enum descriptions are rendered without a node, so their HTML only
+        # depends on the text
+        s = self._enum_desc_cache.get(desc_str)
+        if s is None:
+            s = enum_member.get_html_desc(self.markdown_inst) or ""
+            self._enum_desc_cache[desc_str] = s
+        return s
 
 
     def try_resolve_rel_path(self, src_ref: 'Optional[SourceRefBase]', relpath: str) -> 'Optional[str]':
