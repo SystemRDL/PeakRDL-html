@@ -172,7 +172,8 @@ class SearchIndexer:
         def _write_bucket_file() -> None:
             path = os.path.join(output_dir, "bkt-%d.json" % bucket_file_idx)
             with open(path, 'w', encoding='utf-8') as f:
-                json.dump(bucket_file_dict, f, separators=(',', ':'))
+                # json.dumps() uses the C encoder. json.dump() does not
+                f.write(json.dumps(bucket_file_dict, separators=(',', ':')))
 
         for shorthash in shorthashes:
             # Load buckets
