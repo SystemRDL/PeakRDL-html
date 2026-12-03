@@ -23,7 +23,7 @@ from .search_indexer import SearchIndexer
 from .__about__ import __version__
 
 if TYPE_CHECKING:
-    from typing import Any, Optional, Tuple, List, Dict, Union
+    from typing import Any, Optional, Tuple, List, Dict, Set, Union
     from systemrdl.source_ref import SourceRefBase
 
 # RDLFormatCode tags whose expansion depends on the node they are rendered for.
@@ -132,6 +132,8 @@ class HTMLExporter:
         self._html_name_cache = {} # type: Dict[str, Optional[str]]
         # Image source path to the path of its copy, relative to the output
         self._img_cache = {} # type: Dict[str, str]
+        # Source files that GitMeTheURL could not make a link for
+        self._source_info_failed_paths = set() # type: Set[str]
 
 
     def export(self, nodes: 'Union[Node, List[Node]]', output_dir: str, **kwargs: 'Dict[str, Any]') -> None:
@@ -551,10 +553,15 @@ class HTMLExporter:
 
         # resolve any symlinks to ensure true git path
         path = os.path.realpath(path)
+        if path in self._source_info_failed_paths:
+            return None, None
 
         try:
             return (self.gmtu.get_source_url(path, line), os.path.basename(path))
         except Exception: # pylint: disable=broad-except
+            # GitMeTheURL does not remember failures. They depend on the file
+            # (not in a repo, unknown remote), so do not retry for every node
+            self._source_info_failed_paths.add(path)
             return None, None
 
     def get_node_uid(self, node: Node) -> str:
