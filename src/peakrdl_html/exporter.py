@@ -5,8 +5,10 @@ import json
 import math
 import shutil
 import hashlib
+import multiprocessing
 import xml.dom.minidom
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, cast
 
 import jinja2 as jj
@@ -30,6 +32,10 @@ if TYPE_CHECKING:
 # Text that contains none of these renders identically for every node, so its
 # HTML can be cached and reused
 _NODE_DEPENDENT_DESC_TAGS_RE = re.compile(r"\[(?:index|index_parent|name|instname)\]")
+
+# Parallel page rendering is not worth the worker startup cost for small designs.
+# Each worker is given at least this many pages
+_MIN_PAGES_PER_WORKER = 64
 
 class HTMLExporter:
     def __init__(self, **kwargs: 'Any') -> None:
@@ -71,6 +77,12 @@ class HTMLExporter:
         self.reverse_fields = False
         self.current_top_node = None # type: AddrmapNode
         self._reset_caches()
+
+        # List of pages to render: (page_id, node, children, top_node)
+        # Only populated when rendering pages in parallel. top_node is stored
+        # per page because an export can cover several top-level addrmaps, and
+        # page UIDs are paths relative to that top
+        self._pages = None # type: Optional[List[Tuple[int, Node, Dict[int, Node], AddrmapNode]]]
 
         self.user_static_dir = kwargs.pop("user_static_dir", None) # type: Optional[str]
         self.show_signals = kwargs.pop("show_signals", False)
@@ -159,6 +171,14 @@ class HTMLExporter:
         skip_not_present: bool
             (optional) Control whether nodes with ispresent=false are generated.
             Default is True
+        jobs: int
+            (optional) Number of worker processes used to render pages.
+            ``1`` renders serially in this process. ``0`` uses all available
+            CPUs. Each worker needs extra memory, and 4 workers capture most of
+            the speedup. Workers are forked, so use this from a single-threaded
+            process. Small designs, and platforms without ``fork`` (Windows),
+            are always rendered serially.
+            Default is 1
         """
 
         # if not a list
@@ -177,6 +197,7 @@ class HTMLExporter:
         self.title = title
         self.home_url = kwargs.pop("home_url", None) # type: ignore
         self.skip_not_present = kwargs.pop("skip_not_present", True) # type: ignore
+        jobs = resolve_jobs(kwargs.pop("jobs", 1)) # type: ignore
 
         # Check for stray kwargs
         if kwargs:
@@ -188,6 +209,9 @@ class HTMLExporter:
         self.current_id = -1
         self.indexer = SearchIndexer()
         self._reset_caches()
+        # Serial exports render each page during traversal to keep memory flat.
+        # Parallel exports collect the pages first and hand them out to workers
+        self._pages = [] if jobs > 1 else None
 
         # Copy static files
         static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -211,6 +235,14 @@ class HTMLExporter:
                 )
             self.visit_addressable_node(node)
 
+        if self._pages is None:
+            self._write_shared_files()
+        else:
+            self._write_pages_parallel(self._pages, jobs)
+            self._pages = None
+
+
+    def _write_shared_files(self) -> None:
         # Write out RALData and other data
         self.write_ral_data()
 
@@ -218,7 +250,33 @@ class HTMLExporter:
         self.write_index_page()
 
         # Write search index
-        self.indexer.write_index_js(os.path.join(output_dir, "search"))
+        self.indexer.write_index_js(os.path.join(self.output_dir, "search"))
+
+
+    def _write_pages_parallel(self, pages: 'List[Tuple[int, Node, Dict[int, Node], AddrmapNode]]', jobs: int) -> None:
+        n_workers = min(jobs, len(pages) // _MIN_PAGES_PER_WORKER)
+        if n_workers <= 1:
+            for page in pages:
+                self._write_deferred_page(page)
+            self._write_shared_files()
+            return
+
+        # Workers are forked so that they inherit the exporter and the design
+        # tree without pickling them (same approach as Sphinx's parallel builds)
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=multiprocessing.get_context("fork"),
+            initializer=_page_worker_init,
+            initargs=(self,),
+        ) as pool:
+            # Several chunks per worker to balance uneven page costs
+            chunksize = math.ceil(len(pages) / (n_workers * 4))
+            results = pool.map(_page_worker_write, range(len(pages)), chunksize=chunksize)
+            # Overlap the remaining serial work with page rendering
+            self._write_shared_files()
+            # Wait for the workers. This re-raises any error from them
+            for _ in results:
+                pass
 
 
     def visit_addressable_node(self, node: AddressableNode, parent_id: 'Optional[int]'=None) -> int:
@@ -277,7 +335,7 @@ class HTMLExporter:
             self.RootNodeIds.append(this_id)
 
         # Recurse to children
-        children = OrderedDict()
+        children = OrderedDict() # type: Dict[int, Node]
         for child in node.children(skip_not_present=self.skip_not_present):
             if not isinstance(child, AddressableNode):
                 continue
@@ -286,9 +344,19 @@ class HTMLExporter:
             children[child_id] = child
 
         # Generate page for this node
-        self.write_page(this_id, node, children)
+        if self._pages is None:
+            self.write_page(this_id, node, children)
+        else:
+            self._pages.append((this_id, node, children, self.current_top_node))
 
         return this_id
+
+
+    def _write_deferred_page(self, page: 'Tuple[int, Node, Dict[int, Node], AddrmapNode]') -> None:
+        this_id, node, children, top_node = page
+        # get_node_uid() is relative to the top that owned this page at traversal time
+        self.current_top_node = top_node
+        self.write_page(this_id, node, children)
 
 
     def write_ral_data(self) -> None:
@@ -645,3 +713,33 @@ class PeakRDLJSEncoder(json.JSONEncoder):
             return "%x" % o.v
         else:
             return super().default(o)
+
+
+def resolve_jobs(jobs: int) -> int:
+    """
+    Resolve a requested job count into an actual number of worker processes
+    0 selects all CPUs available to this process
+    """
+    if jobs < 0:
+        raise ValueError("jobs must be >= 0, got %d" % jobs)
+    if "fork" not in multiprocessing.get_all_start_methods():
+        # Workers have to inherit the design by forking
+        return 1
+    if jobs == 0:
+        if hasattr(os, "sched_getaffinity"):
+            return len(os.sched_getaffinity(0))
+        return os.cpu_count() or 1
+    return jobs
+
+
+# Exporter instance used by a page-rendering worker process
+_worker_exporter = None # type: Optional[HTMLExporter]
+
+def _page_worker_init(exporter: HTMLExporter) -> None:
+    global _worker_exporter # pylint: disable=global-statement
+    _worker_exporter = exporter
+
+def _page_worker_write(page_idx: int) -> None:
+    exporter = _worker_exporter
+    assert exporter is not None and exporter._pages is not None
+    exporter._write_deferred_page(exporter._pages[page_idx])
