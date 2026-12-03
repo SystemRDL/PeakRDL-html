@@ -130,6 +130,8 @@ class HTMLExporter:
         self._md_desc_cache = {} # type: Dict[str, Optional[str]]
         self._enum_desc_cache = {} # type: Dict[str, str]
         self._html_name_cache = {} # type: Dict[str, Optional[str]]
+        # Image source path to the path of its copy, relative to the output
+        self._img_cache = {} # type: Dict[str, str]
 
 
     def export(self, nodes: 'Union[Node, List[Node]]', output_dir: str, **kwargs: 'Dict[str, Any]') -> None:
@@ -452,18 +454,16 @@ class HTMLExporter:
                     if path is not None:
                         img_src = path
 
-                if os.path.exists(img_src):
+                # Many nodes can share an image. Only copy it once
+                new_src = self._img_cache.get(img_src)
+                if new_src is None and os.path.exists(img_src):
                     with open(img_src, 'rb') as f:
                         md5 = hashlib.md5(f.read()).hexdigest()
-                    new_path = os.path.join(
-                        self.output_dir, "content",
-                        "%s_%s" % (md5[0:8], os.path.basename(img_src))
-                    )
-                    shutil.copyfile(img_src, new_path)
-                    dom.childNodes[0].attributes["src"].value = os.path.join(
-                        "content",
-                        "%s_%s" % (md5[0:8], os.path.basename(img_src))
-                    )
+                    new_src = os.path.join("content", "%s_%s" % (md5[0:8], os.path.basename(img_src)))
+                    shutil.copyfile(img_src, os.path.join(self.output_dir, new_src))
+                    self._img_cache[img_src] = new_src
+                if new_src is not None:
+                    dom.childNodes[0].attributes["src"].value = new_src
                     return dom.childNodes[0].toxml()
 
                 return m.group(0)
