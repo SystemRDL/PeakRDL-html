@@ -164,6 +164,7 @@ class HTMLExporter:
 
         self.output_dir = output_dir
         self.RALData = []
+        self.RootNodeIds = []
         self.current_id = -1
         self.indexer = SearchIndexer()
 
