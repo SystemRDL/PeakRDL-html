@@ -100,6 +100,14 @@ Perform the export!
     * If a URL is specified, adds a home button to return to a parent home page.
 * `skip_not_present`
     * Control whether nodes with `ispresent=false` are generated. Default is True.
+* `jobs`
+    * Number of worker processes used to render pages. `1` renders serially,
+      `0` uses all available CPUs. Default is 1, also for `peakrdl html -j N`.
+    * Each worker needs extra memory, so more is not always better: 4 workers
+      capture most of the speedup.
+    * Workers are forked from the calling process, so use `jobs` from a
+      single-threaded process. Small designs, and platforms without `fork`
+      (Windows), always render serially.
 
 
 ### API Example
