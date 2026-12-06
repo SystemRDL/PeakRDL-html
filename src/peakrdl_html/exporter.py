@@ -108,7 +108,10 @@ class HTMLExporter:
         self.jj_env = jj.Environment(
             loader=loader,
             autoescape=jj.select_autoescape(['html']),
-            undefined=jj.StrictUndefined
+            undefined=jj.StrictUndefined,
+            # Load each template once instead of re-checking its file on every
+            # page. Template edits made while this exporter exists are not seen
+            auto_reload=False,
         )
 
         self.gmtu = GitMeTheURL(gmtu_translators)
