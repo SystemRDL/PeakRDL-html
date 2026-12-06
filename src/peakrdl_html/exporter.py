@@ -5,8 +5,10 @@ import json
 import math
 import shutil
 import hashlib
+import multiprocessing
 import xml.dom.minidom
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
 from typing import TYPE_CHECKING, cast
 
 import jinja2 as jj
@@ -23,8 +25,17 @@ from .search_indexer import SearchIndexer
 from .__about__ import __version__
 
 if TYPE_CHECKING:
-    from typing import Any, Optional, Tuple, List, Dict, Union
+    from typing import Any, Optional, Tuple, List, Dict, Set, Union
     from systemrdl.source_ref import SourceRefBase
+
+# RDLFormatCode tags whose expansion depends on the node they are rendered for.
+# Text that contains none of these renders identically for every node, so its
+# HTML can be cached and reused
+_NODE_DEPENDENT_DESC_TAGS_RE = re.compile(r"\[(?:index|index_parent|name|instname)\]")
+
+# Parallel page rendering is not worth the worker startup cost for small designs.
+# Each worker is given at least this many pages
+_MIN_PAGES_PER_WORKER = 64
 
 class HTMLExporter:
     def __init__(self, **kwargs: 'Any') -> None:
@@ -65,6 +76,13 @@ class HTMLExporter:
         self.skip_not_present = True
         self.reverse_fields = False
         self.current_top_node = None # type: AddrmapNode
+        self._reset_caches()
+
+        # List of pages to render: (page_id, node, children, top_node)
+        # Only populated when rendering pages in parallel. top_node is stored
+        # per page because an export can cover several top-level addrmaps, and
+        # page UIDs are paths relative to that top
+        self._pages = None # type: Optional[List[Tuple[int, Node, Dict[int, Node], AddrmapNode]]]
 
         self.user_static_dir = kwargs.pop("user_static_dir", None) # type: Optional[str]
         self.show_signals = kwargs.pop("show_signals", False)
@@ -108,12 +126,26 @@ class HTMLExporter:
         self.jj_env = jj.Environment(
             loader=loader,
             autoescape=jj.select_autoescape(['html']),
-            undefined=jj.StrictUndefined
+            undefined=jj.StrictUndefined,
+            # Load each template once instead of re-checking its file on every
+            # page. Template edits made while this exporter exists are not seen
+            auto_reload=False,
         )
 
         self.gmtu = GitMeTheURL(gmtu_translators)
 
         self.indexer = None # type: SearchIndexer
+
+
+    def _reset_caches(self) -> None:
+        # Rendered HTML, keyed by the RDL text it was rendered from
+        self._md_desc_cache = {} # type: Dict[str, Optional[str]]
+        self._enum_desc_cache = {} # type: Dict[str, str]
+        self._html_name_cache = {} # type: Dict[str, Optional[str]]
+        # Image source path to the path of its copy, relative to the output
+        self._img_cache = {} # type: Dict[str, str]
+        # Source files that GitMeTheURL could not make a link for
+        self._source_info_failed_paths = set() # type: Set[str]
 
 
     def export(self, nodes: 'Union[Node, List[Node]]', output_dir: str, **kwargs: 'Dict[str, Any]') -> None:
@@ -139,6 +171,14 @@ class HTMLExporter:
         skip_not_present: bool
             (optional) Control whether nodes with ispresent=false are generated.
             Default is True
+        jobs: int
+            (optional) Number of worker processes used to render pages.
+            ``1`` renders serially in this process. ``0`` uses all available
+            CPUs. Each worker needs extra memory, and 4 workers capture most of
+            the speedup. Workers are forked, so use this from a single-threaded
+            process. Small designs, and platforms without ``fork`` (Windows),
+            are always rendered serially.
+            Default is 1
         """
 
         # if not a list
@@ -157,6 +197,7 @@ class HTMLExporter:
         self.title = title
         self.home_url = kwargs.pop("home_url", None) # type: ignore
         self.skip_not_present = kwargs.pop("skip_not_present", True) # type: ignore
+        jobs = resolve_jobs(kwargs.pop("jobs", 1)) # type: ignore
 
         # Check for stray kwargs
         if kwargs:
@@ -164,8 +205,13 @@ class HTMLExporter:
 
         self.output_dir = output_dir
         self.RALData = []
+        self.RootNodeIds = []
         self.current_id = -1
         self.indexer = SearchIndexer()
+        self._reset_caches()
+        # Serial exports render each page during traversal to keep memory flat.
+        # Parallel exports collect the pages first and hand them out to workers
+        self._pages = [] if jobs > 1 else None
 
         # Copy static files
         static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -189,6 +235,14 @@ class HTMLExporter:
                 )
             self.visit_addressable_node(node)
 
+        if self._pages is None:
+            self._write_shared_files()
+        else:
+            self._write_pages_parallel(self._pages, jobs)
+            self._pages = None
+
+
+    def _write_shared_files(self) -> None:
         # Write out RALData and other data
         self.write_ral_data()
 
@@ -196,7 +250,33 @@ class HTMLExporter:
         self.write_index_page()
 
         # Write search index
-        self.indexer.write_index_js(os.path.join(output_dir, "search"))
+        self.indexer.write_index_js(os.path.join(self.output_dir, "search"))
+
+
+    def _write_pages_parallel(self, pages: 'List[Tuple[int, Node, Dict[int, Node], AddrmapNode]]', jobs: int) -> None:
+        n_workers = min(jobs, len(pages) // _MIN_PAGES_PER_WORKER)
+        if n_workers <= 1:
+            for page in pages:
+                self._write_deferred_page(page)
+            self._write_shared_files()
+            return
+
+        # Workers are forked so that they inherit the exporter and the design
+        # tree without pickling them (same approach as Sphinx's parallel builds)
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=multiprocessing.get_context("fork"),
+            initializer=_page_worker_init,
+            initargs=(self,),
+        ) as pool:
+            # Several chunks per worker to balance uneven page costs
+            chunksize = math.ceil(len(pages) / (n_workers * 4))
+            results = pool.map(_page_worker_write, range(len(pages)), chunksize=chunksize)
+            # Overlap the remaining serial work with page rendering
+            self._write_shared_files()
+            # Wait for the workers. This re-raises any error from them
+            for _ in results:
+                pass
 
 
     def visit_addressable_node(self, node: AddressableNode, parent_id: 'Optional[int]'=None) -> int:
@@ -255,7 +335,7 @@ class HTMLExporter:
             self.RootNodeIds.append(this_id)
 
         # Recurse to children
-        children = OrderedDict()
+        children = OrderedDict() # type: Dict[int, Node]
         for child in node.children(skip_not_present=self.skip_not_present):
             if not isinstance(child, AddressableNode):
                 continue
@@ -264,9 +344,19 @@ class HTMLExporter:
             children[child_id] = child
 
         # Generate page for this node
-        self.write_page(this_id, node, children)
+        if self._pages is None:
+            self.write_page(this_id, node, children)
+        else:
+            self._pages.append((this_id, node, children, self.current_top_node))
 
         return this_id
+
+
+    def _write_deferred_page(self, page: 'Tuple[int, Node, Dict[int, Node], AddrmapNode]') -> None:
+        this_id, node, children, top_node = page
+        # get_node_uid() is relative to the top that owned this page at traversal time
+        self.current_top_node = top_node
+        self.write_page(this_id, node, children)
 
 
     def write_ral_data(self) -> None:
@@ -324,6 +414,7 @@ class HTMLExporter:
             'has_enum_encoding' : has_enum_encoding,
             'get_enum_desc': self.get_enum_html_desc,
             'get_node_desc': self.get_node_html_desc,
+            'get_node_name': self.get_node_html_name,
             'get_child_addr_digits': self.get_child_addr_digits,
             'show_signals': self.show_signals,
             'has_extra_property_doc': self.has_extra_property_doc,
@@ -347,9 +438,10 @@ class HTMLExporter:
         uid = self.get_node_uid(node)
 
         template = self.jj_env.get_template(self._template_map[type(node)])
-        stream = template.stream(context)
         output_path = os.path.join(self.output_dir, "content", "%s.html" % uid)
-        stream.dump(output_path)
+        # One write. Streaming the template writes thousands of tiny chunks
+        with open(output_path, 'wb') as f:
+            f.write(template.render(context).encode('utf-8'))
 
 
     def write_index_page(self) -> None:
@@ -384,7 +476,19 @@ class HTMLExporter:
         - Transform img paths that point to local files. Copy referenced image to output
         """
 
-        desc = node.get_html_desc(self.markdown_inst)
+        desc_str = node.get_property('desc')
+        if desc_str is None:
+            return None
+
+        if _NODE_DEPENDENT_DESC_TAGS_RE.search(desc_str):
+            desc = node.get_html_desc(self.markdown_inst)
+        else:
+            # Many nodes share the same description text. Markdown conversion
+            # is costly, so only do it once per unique text
+            desc = self._md_desc_cache.get(desc_str)
+            if desc is None:
+                desc = node.get_html_desc(self.markdown_inst)
+                self._md_desc_cache[desc_str] = desc
         if desc is None:
             return desc
 
@@ -420,18 +524,16 @@ class HTMLExporter:
                     if path is not None:
                         img_src = path
 
-                if os.path.exists(img_src):
+                # Many nodes can share an image. Only copy it once
+                new_src = self._img_cache.get(img_src)
+                if new_src is None and os.path.exists(img_src):
                     with open(img_src, 'rb') as f:
                         md5 = hashlib.md5(f.read()).hexdigest()
-                    new_path = os.path.join(
-                        self.output_dir, "content",
-                        "%s_%s" % (md5[0:8], os.path.basename(img_src))
-                    )
-                    shutil.copyfile(img_src, new_path)
-                    dom.childNodes[0].attributes["src"].value = os.path.join(
-                        "content",
-                        "%s_%s" % (md5[0:8], os.path.basename(img_src))
-                    )
+                    new_src = os.path.join("content", "%s_%s" % (md5[0:8], os.path.basename(img_src)))
+                    shutil.copyfile(img_src, os.path.join(self.output_dir, new_src))
+                    self._img_cache[img_src] = new_src
+                if new_src is not None:
+                    dom.childNodes[0].attributes["src"].value = new_src
                     return dom.childNodes[0].toxml()
 
                 return m.group(0)
@@ -440,12 +542,34 @@ class HTMLExporter:
         return desc
 
 
+    def get_node_html_name(self, node: Node) -> 'Optional[str]':
+        """
+        Cached equivalent of ``node.get_html_name()``
+        """
+        name_str = node.get_property('name', default=None)
+        # [instname] is the only node-dependent tag that is expanded in names
+        if name_str is None or "[instname]" in name_str:
+            return node.get_html_name()
+
+        name = self._html_name_cache.get(name_str)
+        if name is None:
+            name = node.get_html_name()
+            self._html_name_cache[name_str] = name
+        return name
+
+
     def get_enum_html_desc(self, enum_member) -> str: # type: ignore
-        s = enum_member.get_html_desc(self.markdown_inst)
-        if s:
-            return s
-        else:
+        desc_str = enum_member.rdl_desc
+        if desc_str is None:
             return ""
+
+        # Enum descriptions are rendered without a node, so their HTML only
+        # depends on the text
+        s = self._enum_desc_cache.get(desc_str)
+        if s is None:
+            s = enum_member.get_html_desc(self.markdown_inst) or ""
+            self._enum_desc_cache[desc_str] = s
+        return s
 
 
     def try_resolve_rel_path(self, src_ref: 'Optional[SourceRefBase]', relpath: str) -> 'Optional[str]':
@@ -497,10 +621,15 @@ class HTMLExporter:
 
         # resolve any symlinks to ensure true git path
         path = os.path.realpath(path)
+        if path in self._source_info_failed_paths:
+            return None, None
 
         try:
             return (self.gmtu.get_source_url(path, line), os.path.basename(path))
         except Exception: # pylint: disable=broad-except
+            # GitMeTheURL does not remember failures. They depend on the file
+            # (not in a repo, unknown remote), so do not retry for every node
+            self._source_info_failed_paths.add(path)
             return None, None
 
     def get_node_uid(self, node: Node) -> str:
@@ -584,3 +713,33 @@ class PeakRDLJSEncoder(json.JSONEncoder):
             return "%x" % o.v
         else:
             return super().default(o)
+
+
+def resolve_jobs(jobs: int) -> int:
+    """
+    Resolve a requested job count into an actual number of worker processes
+    0 selects all CPUs available to this process
+    """
+    if jobs < 0:
+        raise ValueError("jobs must be >= 0, got %d" % jobs)
+    if "fork" not in multiprocessing.get_all_start_methods():
+        # Workers have to inherit the design by forking
+        return 1
+    if jobs == 0:
+        if hasattr(os, "sched_getaffinity"):
+            return len(os.sched_getaffinity(0))
+        return os.cpu_count() or 1
+    return jobs
+
+
+# Exporter instance used by a page-rendering worker process
+_worker_exporter = None # type: Optional[HTMLExporter]
+
+def _page_worker_init(exporter: HTMLExporter) -> None:
+    global _worker_exporter # pylint: disable=global-statement
+    _worker_exporter = exporter
+
+def _page_worker_write(page_idx: int) -> None:
+    exporter = _worker_exporter
+    assert exporter is not None and exporter._pages is not None
+    exporter._write_deferred_page(exporter._pages[page_idx])

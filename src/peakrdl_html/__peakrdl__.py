@@ -55,6 +55,15 @@ class Exporter(ExporterSubcommandPlugin):
             help="Show fields in reverse order (LSB to MSB)"
         )
 
+        arg_group.add_argument(
+            "-j", "--jobs",
+            dest="jobs",
+            metavar="N",
+            type=int,
+            default=1,
+            help="Render pages in N worker processes (default 1). 0 uses all available CPUs. Each worker needs extra memory; 4 captures most of the speedup."
+        )
+
     def do_export(self, top_node: 'AddrmapNode', options: 'argparse.Namespace') -> None:
         generate_source_links = self.cfg['generate_source_links']
         if generate_source_links is None:
@@ -75,4 +84,5 @@ class Exporter(ExporterSubcommandPlugin):
             options.output,
             title=options.title,
             home_url=options.home_url,
+            jobs=options.jobs,
         )
