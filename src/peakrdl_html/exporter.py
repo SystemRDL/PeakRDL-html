@@ -348,9 +348,10 @@ class HTMLExporter:
         uid = self.get_node_uid(node)
 
         template = self.jj_env.get_template(self._template_map[type(node)])
-        stream = template.stream(context)
         output_path = os.path.join(self.output_dir, "content", "%s.html" % uid)
-        stream.dump(output_path)
+        # One write. Streaming the template writes thousands of tiny chunks
+        with open(output_path, 'wb') as f:
+            f.write(template.render(context).encode('utf-8'))
 
 
     def write_index_page(self) -> None:
