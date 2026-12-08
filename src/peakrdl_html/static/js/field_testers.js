@@ -68,18 +68,35 @@ function update_field_value_testers(){
     userHooks.onRegValueEditorChange();
 }
 
+function field_width(field){
+    return Math.abs(field.msb - field.lsb) + 1;
+}
+
+// Convert between a field value and the bits in its register slice.
+// Reversing an msb0 field is the same operation in either direction.
+function field_slice_bits(field, value){
+    var width = field_width(field);
+    if(field.msb >= field.lsb){
+        return value & ((1n << BigInt(width)) - 1n);
+    }
+
+    var result = 0n;
+    for(var i=0; i<width; i++){
+        result = (result << 1n) | (value & 1n);
+        value >>= 1n;
+    }
+    return result;
+}
+
 function update_reg_value_tester(){
     // Update the register tester input based on all of the individual field inputs
     var reg_value = 0n;
     var node = RAL.get_node(CurrentID);
     for(var i=0; i<node.fields.length; i++){
-        var msb = BigInt(node.fields[i].msb);
-        var lsb = BigInt(node.fields[i].lsb);
-        var el = document.getElementById("_FieldValueTester" + node.fields[i].name);
-        var value = BigInt(el.value);
-        var mask = (1n << (msb - lsb + 1n)) - 1n;
-        value = value & mask;
-        reg_value = reg_value + (value << lsb);
+        var field = node.fields[i];
+        var el = document.getElementById("_FieldValueTester" + field.name);
+        var offset = BigInt(Math.min(field.msb, field.lsb));
+        reg_value |= field_slice_bits(field, BigInt(el.value)) << offset;
     }
     var reg_el = document.getElementById("_RegValueTester");
     reg_el.value = "0x" + reg_value.toString(16);
@@ -92,11 +109,9 @@ function update_field_value_tester(idx){
     var reg_value = BigInt(reg_el.value);
     var node = RAL.get_node(CurrentID);
 
-    var msb = BigInt(node.fields[idx].msb);
-    var lsb = BigInt(node.fields[idx].lsb);
-    var value = reg_value >> lsb;
-    var mask = (1n << (msb - lsb + 1n)) - 1n;
-    value = value & mask;
+    var field = node.fields[idx];
+    var offset = BigInt(Math.min(field.msb, field.lsb));
+    var value = field_slice_bits(field, reg_value >> offset);
     var el = document.getElementById("_FieldValueTester" + node.fields[idx].name);
     el.value = format_field_value(idx, value);
     el.classList.remove("invalid");
@@ -165,8 +180,6 @@ function onDecodedFieldEnumChange(el) {
 function onDecodedFieldInput(el){
     var idx = RAL.lookup_field_idx(el.dataset.name);
     var node = RAL.get_node(CurrentID);
-    var msb = BigInt(node.fields[idx].msb);
-    var lsb = BigInt(node.fields[idx].lsb);
     var value;
 
     try {
@@ -175,7 +188,7 @@ function onDecodedFieldInput(el){
         value = -1n;
     }
 
-    var max_value = 1n << (msb - lsb + 1n);
+    var max_value = 1n << BigInt(field_width(node.fields[idx]));
     if((value < 0) || (value >= max_value)){
         if(!el.classList.contains("invalid")) el.classList.add("invalid");
         return;
